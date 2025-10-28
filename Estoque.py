@@ -1,13 +1,12 @@
 
-# app: estoque_roles_transfer_mysql_lotes_produtos_minimo_pedido.py
-# Recursos: RBAC (admin/operator) + Transferência + MySQL/SQLite + Lotes + Produtos
-# + Dashboard com "Abaixo do Estoque Mínimo" e botão "Gerar pedido de compra (CSV)"
+# app: estoque_roles_transfer_mysql_lotes_produto_minimo_pedido_del_lote_obrig.py
+# Recursos: RBAC + Transferência + MySQL/SQLite + Lotes (OBRIGATÓRIO) + Produtos
+# Dashboard: Abaixo do mínimo + Pedido de compra (CSV)
+# Histórico: Exclusão de movimentações (ADMIN)
 #
 # Como rodar:
-# pip install streamlit sqlalchemy pandas python-dateutil streamlit-authenticator pymysql
-# export ESTOQUE_URL="mysql+pymysql://user:pass@host:3306/estoque?charset=utf8mb4"  (produção)
-#   ou export ESTOQUE_DB="estoque.db"                                               (desenv SQLite)
-# streamlit run estoque_roles_transfer_mysql_lotes_produtos_minimo_pedido.py
+# pip install streamlit sqlalchemy pandas python-dateutil streamlit-authenticator pymysql python-dotenv
+# streamlit run estoque_roles_transfer_mysql_lotes_produto_minimo_pedido_del_lote_obrig.py
 
 import os
 import datetime as dt
@@ -25,16 +24,23 @@ from sqlalchemy.engine import Engine
 
 import streamlit_authenticator as stauth
 
-from dotenv import load_dotenv
-load_dotenv()  # Carrega variáveis do arquivo .env automaticamente
-
+# ==== Secrets / .env support ====
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:
+    pass
 
 # =========================
 # Config / DB
 # =========================
-APP_TITLE = "📦 CONTROLE DE ESTOQUE"
-DB_URL = os.environ.get("ESTOQUE_URL") or f"sqlite:///{os.environ.get('ESTOQUE_DB','estoque.db')}"
-engine: Engine = create_engine(DB_URL, echo=False, future=True, pool_pre_ping=True)
+APP_TITLE = "📦 Controle de Estoque"
+DB_URL = (
+    #st.secrets.get("ESTOQUE_URL", None)
+    os.environ.get("ESTOQUE_URL")
+    or f"sqlite:///{os.environ.get('ESTOQUE_DB','estoque.db')}"
+)
+engine: Engine = create_engine(DB_URL, echo=False, future=True, pool_pre_ping=True, pool_recycle=3600)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
 Base = declarative_base()
 
@@ -114,8 +120,8 @@ class Movement(Base):
     __tablename__ = "movements"
     id = Column(Integer, primary_key=True)
     product_id = Column(Integer, ForeignKey("products.id"), nullable=False, index=True)
-    warehouse_id = Column(Integer, ForeignKey("warehouses.id"), nullable=True, index=True)
-    lot = Column(String(64), nullable=True, index=True)  # Lote
+    warehouse_id = Column(Integer, ForeignKey("warehouses.id"), nullable=False, index=True)
+    lot = Column(String(64), nullable=False, index=True)  # Lote OBRIGATÓRIO
     date = Column(DateTime, nullable=False, default=func.now(), index=True)
     mtype = Column(String(16), nullable=False)  # 'in', 'out', 'adjust'
     quantity = Column(Float, nullable=False)
@@ -133,12 +139,18 @@ def init_db():
     # Migração leve: acrescentar colunas se faltarem
     insp = inspect(engine)
     if "movements" in insp.get_table_names():
-        cols = [c["name"] for c in insp.get_columns("movements")]
+        cols = {c["name"] for c in insp.get_columns("movements")}
         with engine.begin() as conn:
             if "warehouse_id" not in cols:
                 conn.execute(text("ALTER TABLE movements ADD COLUMN warehouse_id INTEGER"))
             if "lot" not in cols:
                 conn.execute(text("ALTER TABLE movements ADD COLUMN lot VARCHAR(64)"))
+            # Força NOT NULL de lote logicamente (não dá para alterar facilmente em SQLite):
+            if "lot" in cols:
+                try:
+                    conn.execute(text("UPDATE movements SET lot = 'SEMLOTE' WHERE lot IS NULL"))
+                except Exception:
+                    pass
 
     # Garante depósito padrão e backfill
     with SessionLocal() as s:
@@ -281,7 +293,7 @@ def stock_in_warehouse_lot(session: Session, product_id: int, warehouse_id: int,
     if lot:
         q = q.where(mv.lot == lot)
     else:
-        q = q.where(mv.lot.is_(None))
+        q = q.where(mv.lot == 'SEMLOTE')
     return float(session.execute(q).scalar_one())
 
 # =========================
@@ -361,20 +373,16 @@ def page_dashboard(session: Session, role: str):
 
         # Botão de pedido de compra (CSV)
         with st.expander("📥 Gerar pedido de compra", expanded=True):
-            # Pode-se escolher arredondamento da sugestão para inteiro (para unidades inteiras)
             arred = st.checkbox("Arredondar sugestão para inteiro", value=False, key="round_sugestao")
             out = view.copy()
             if arred:
                 out["SugestaoCompra"] = out["SugestaoCompra"].round(0).astype(int)
-                # Recalcula TotalSugerido para manter coerência
                 out["TotalSugerido"] = (out["SugestaoCompra"] * out["Custo Unit."]).round(2)
-
             out["Data Pedido"] = dt.date.today().isoformat()
             out = out.rename(columns={
                 "SugestaoCompra":"Qtd Sugerida",
                 "TotalSugerido":"Total (R$)"
             })
-
             csv = out.to_csv(index=False).encode("utf-8-sig")
             st.download_button(
                 "⬇️ Baixar pedido de compra (CSV)",
@@ -385,21 +393,21 @@ def page_dashboard(session: Session, role: str):
 
 def page_produtos(session: Session, role: str):
     st.subheader("Cadastro de Produtos")
-    can_edit = role == "admin", "oper"
+    can_edit = role == "admin"
 
     with st.expander("➕ Novo produto", expanded=False):
         col1, col2, col3 = st.columns(3)
         with col1:
-            code = st.text_input("Código*", placeholder="Ex.: 0001-ABC", disabled=not can_edit)
-            name = st.text_input("Nome*", placeholder="Descrição do produto", disabled=not can_edit)
-            unit = st.text_input("Unidade*", value="un", disabled=not can_edit)
+            code = st.text_input("Código*", placeholder="Ex.: 0001-ABC", disabled=not can_edit, key="new_code")
+            name = st.text_input("Nome*", placeholder="Descrição do produto", disabled=not can_edit, key="new_name")
+            unit = st.text_input("Unidade*", value="un", disabled=not can_edit, key="new_unit")
         with col2:
-            category = st.text_input("Categoria", placeholder="Ex.: Matéria-prima", disabled=not can_edit)
-            min_stock = st.number_input("Estoque mínimo", min_value=0.0, step=1.0, value=0.0, disabled=not can_edit)
-            unit_cost = st.number_input("Custo unitário (R$)", min_value=0.0, step=0.01, value=0.0, format="%.2f", disabled=not can_edit)
+            category = st.text_input("Categoria", placeholder="Ex.: Matéria-prima", disabled=not can_edit, key="new_category")
+            min_stock = st.number_input("Estoque mínimo", min_value=0.0, step=1.0, value=0.0, disabled=not can_edit, key="new_min_stock")
+            unit_cost = st.number_input("Custo unitário (R$)", min_value=0.0, step=0.01, value=0.0, format="%.2f", disabled=not can_edit, key="new_unit_cost")
         with col3:
-            active = st.checkbox("Ativo", value=True, disabled=not can_edit, key="prod_new_active")
-            if st.button("Salvar produto", type="primary", disabled=not can_edit):
+            active = st.checkbox("Ativo", value=True, disabled=not can_edit, key="new_active")
+            if st.button("Salvar produto", type="primary", disabled=not can_edit, key="btn_save_new_prod"):
                 if not code or not name or not unit:
                     st.error("Preencha os campos obrigatórios (Código, Nome, Unidade).")
                 else:
@@ -418,19 +426,19 @@ def page_produtos(session: Session, role: str):
     st.subheader("Editar / Desativar")
     prod = product_selectbox(session, label="Selecione um produto para editar", key="edit_prod", only_active=False)
     if prod:
-        can_edit = role == "admin", "oper"
+        can_edit = role == "admin"
         e1, e2, e3 = st.columns(3)
         with e1:
-            new_code = st.text_input("Código", value=prod.code, disabled=not can_edit)
-            new_name = st.text_input("Nome", value=prod.name, disabled=not can_edit)
-            new_unit = st.text_input("Unidade", value=prod.unit, disabled=not can_edit)
+            new_code = st.text_input("Código", value=prod.code, disabled=not can_edit, key=f"edit_code_{prod.id}")
+            new_name = st.text_input("Nome", value=prod.name, disabled=not can_edit, key=f"edit_name_{prod.id}")
+            new_unit = st.text_input("Unidade", value=prod.unit, disabled=not can_edit, key=f"edit_unit_{prod.id}")
         with e2:
-            new_category = st.text_input("Categoria", value=prod.category or "", disabled=not can_edit)
-            new_min = st.number_input("Estoque mínimo", min_value=0.0, step=1.0, value=float(prod.min_stock), disabled=not can_edit)
-            new_cost = st.number_input("Custo unitário (R$)", min_value=0.0, step=0.01, value=float(prod.unit_cost), format="%.2f", disabled=not can_edit)
+            new_category = st.text_input("Categoria", value=prod.category or "", disabled=not can_edit, key=f"edit_category_{prod.id}")
+            new_min = st.number_input("Estoque mínimo", min_value=0.0, step=1.0, value=float(prod.min_stock), disabled=not can_edit, key=f"edit_min_{prod.id}")
+            new_cost = st.number_input("Custo unitário (R$)", min_value=0.0, step=0.01, value=float(prod.unit_cost), format="%.2f", disabled=not can_edit, key=f"edit_cost_{prod.id}")
         with e3:
             new_active = st.checkbox("Ativo", value=prod.active, disabled=not can_edit, key=f"prod_edit_active_{prod.id}")
-            if st.button("Atualizar", type="primary", disabled=not can_edit):
+            if st.button("Atualizar", type="primary", disabled=not can_edit, key=f"btn_update_{prod.id}"):
                 if new_code != prod.code:
                     dupe = session.execute(select(Product).where(Product.code == new_code)).scalar_one_or_none()
                     if dupe:
@@ -446,7 +454,7 @@ def page_produtos(session: Session, role: str):
                 session.commit()
                 st.success("Produto atualizado!")
 
-            if st.button("Excluir produto", type="secondary", disabled=not can_edit):
+            if st.button("Excluir produto", type="secondary", disabled=not can_edit, key=f"btn_delete_{prod.id}"):
                 session.delete(prod)
                 session.commit()
                 st.success("Produto excluído! (movimentações também removidas)")
@@ -472,19 +480,24 @@ def page_movimentos(session: Session, username: str, role: str):
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
-        qty = st.number_input("Quantidade*", min_value=0.0, step=1.0, value=0.0)
+        qty = st.number_input("Quantidade*", min_value=0.0, step=1.0, value=0.0, key="mov_qty")
     with c2:
-        unit_cost = st.number_input("Custo unitário (opcional)", min_value=0.0, step=0.01, value=0.0, format="%.2f")
+        unit_cost = st.number_input("Custo unitário (opcional)", min_value=0.0, step=0.01, value=0.0, format="%.2f", key="mov_unit_cost")
     with c3:
-        lot = st.text_input("Lote (opcional)", placeholder="Ex.: L2309A")
+        lot = st.text_input("Lote*", placeholder="Ex.: L2309A", key="mov_lot")
     with c4:
-        when_date = st.date_input("Data", value=dt.date.today())
-        when_time = st.time_input("Hora", value=dt.datetime.now().time().replace(microsecond=0))
+        when_date = st.date_input("Data", value=dt.date.today(), key="mov_date")
+        when_time = st.time_input("Hora", value=dt.datetime.now().time().replace(microsecond=0), key="mov_time")
 
-    note = st.text_area("Observação")
-    user = st.text_input("Usuário (opcional)", value=username or "")
+    note = st.text_area("Observação", key="mov_note")
+    user = st.text_input("Usuário (opcional)", value=username or "", key="mov_user")
 
-    if st.button("Lançar movimento", type="primary"):
+    if st.button("Lançar movimento", type="primary", key="btn_mov_add"):
+        lot_norm = (lot or "").strip()
+        if not lot_norm:
+            st.error("Lote é obrigatório para todas as movimentações.")
+            st.stop()
+
         if not validate_positive(qty, "quantidade"):
             st.stop()
         uc = float(unit_cost) if unit_cost and unit_cost > 0 else None
@@ -497,20 +510,20 @@ def page_movimentos(session: Session, username: str, role: str):
             if wh_src.id == wh_dst.id:
                 st.error("Origem e destino não podem ser o mesmo depósito.")
                 st.stop()
-            saldo_origem = stock_in_warehouse_lot(session, prod.id, wh_src.id, lot if lot else None)
+            saldo_origem = stock_in_warehouse_lot(session, prod.id, wh_src.id, lot_norm)
             if saldo_origem < qty:
-                st.error(f"Saldo insuficiente em {wh_src.code} para o lote '{lot or '∅'}': disponível {saldo_origem:.2f} {prod.unit}.")
+                st.error(f"Saldo insuficiente em {wh_src.code} para o lote '{lot_norm}': disponível {saldo_origem:.2f} {prod.unit}.")
                 st.stop()
             try:
-                mv_out = Movement(product_id=prod.id, warehouse_id=wh_src.id, lot=lot or None, mtype="out",
+                mv_out = Movement(product_id=prod.id, warehouse_id=wh_src.id, lot=lot_norm, mtype="out",
                                   quantity=float(qty), unit_cost=uc, note=f"Transferência p/ [{wh_dst.code}] {wh_dst.name}. {note or ''}".strip(),
                                   user=user or None, date=when)
-                mv_in = Movement(product_id=prod.id, warehouse_id=wh_dst.id, lot=lot or None, mtype="in",
+                mv_in = Movement(product_id=prod.id, warehouse_id=wh_dst.id, lot=lot_norm, mtype="in",
                                  quantity=float(qty), unit_cost=uc, note=f"Transferência de [{wh_src.code}] {wh_src.name}. {note or ''}".strip(),
                                  user=user or None, date=when)
                 session.add_all([mv_out, mv_in])
                 session.commit()
-                st.success("Transferência registrado!")
+                st.success("Transferência registrada!")
             except Exception as e:
                 session.rollback()
                 st.error(f"Erro ao registrar transferência: {e}")
@@ -518,7 +531,7 @@ def page_movimentos(session: Session, username: str, role: str):
             if not wh_src:
                 st.error("Selecione o depósito.")
                 st.stop()
-            mv = Movement(product_id=prod.id, warehouse_id=wh_src.id, lot=lot or None, mtype=mtype, quantity=float(qty),
+            mv = Movement(product_id=prod.id, warehouse_id=wh_src.id, lot=lot_norm, mtype=mtype, quantity=float(qty),
                           unit_cost=uc, note=note or None, user=user or None, date=when)
             session.add(mv)
             session.commit()
@@ -528,11 +541,14 @@ def page_movimentos(session: Session, username: str, role: str):
     st.subheader("Histórico de Movimentações")
 
     with st.expander("Filtros", expanded=False):
-        start = st.date_input("Início", value=dt.date.today() - dt.timedelta(days=30))
-        end = st.date_input("Fim", value=dt.date.today())
-        tipo = st.multiselect("Tipos", options=["in","out","adjust"], default=["in","out","adjust"])
+        start = st.date_input("Início", value=dt.date.today() - dt.timedelta(days=30), key="hist_start")
+        end = st.date_input("Fim", value=dt.date.today(), key="hist_end")
+        tipo = st.multiselect("Tipos", options=["in","out","adjust"], default=["in","out","adjust"], key="hist_tipo")
         whf = warehouse_selectbox(session, label="Filtrar depósito", key="hist_wh", only_active=False)
-        texto = st.text_input("Busca (obs/usuário/produto/lote)")
+        texto = st.text_input("Busca (obs/usuário/produto/lote)", key="hist_busca")
+        allow_delete = False
+        if st.session_state.get("role") == "admin":
+            allow_delete = st.checkbox("Habilitar exclusão de movimentações (ADMIN)", value=False, key="allow_del")
 
     mv = Movement; pr = Product; wh = Warehouse
     q = select(mv, pr, wh).join(pr, mv.product_id == pr.id).join(wh, mv.warehouse_id == wh.id)
@@ -545,28 +561,31 @@ def page_movimentos(session: Session, username: str, role: str):
     if texto:
         like = f"%{texto}%"
         q = q.where((mv.note.ilike(like)) | (mv.user.ilike(like)) | (pr.name.ilike(like)) | (pr.code.ilike(like)) | (wh.name.ilike(like)) | (wh.code.ilike(like)) | (mv.lot.ilike(like)))
-    q = q.order_by(mv.date.desc()).limit(2000)
+    q = q.order_by(mv.date.desc()).limit(1000)
     rows = session.execute(q).all()
     if not rows:
         st.info("Sem movimentações no período.")
     else:
-        data = []
         for mvx, prx, whx in rows:
-            data.append({
-                "Data/Hora": mvx.date.strftime("%d/%m/%Y %H:%M:%S"),
-                "Depósito": f"[{whx.code}] {whx.name}",
-                "Código": prx.code,
-                "Produto": prx.name,
-                "Lote": mvx.lot or "",
-                "Tipo": mvx.mtype,
-                "Qtd": mvx.quantity,
-                "Un": prx.unit,
-                "Custo": mvx.unit_cost if mvx.unit_cost is not None else prx.unit_cost,
-                "Obs": mvx.note or "",
-                "Usuário": mvx.user or ""
-            })
-        df = pd.DataFrame(data)
-        st.dataframe(df, use_container_width=True, height=420)
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([2,2,3,2])
+                c1.write(f"**#{mvx.id} — {mvx.date.strftime('%d/%m/%Y %H:%M:%S')}**")
+                c1.caption(f"{mvx.mtype.upper()} • Lote: `{mvx.lot}` • Usuário: {mvx.user or '-'}")
+                c2.write(f"**{prx.code} — {prx.name}**")
+                c2.caption(f"Qtd: {mvx.quantity:g} {prx.unit} • Custo: {mvx.unit_cost if mvx.unit_cost is not None else prx.unit_cost}")
+                c3.write(f"**Depósito:** [{whx.code}] {whx.name}")
+                c3.caption(f"Obs: {mvx.note or '-'}")
+                if allow_delete and st.session_state.get("role") == "admin":
+                    btn = c4.button("🗑️ Excluir", key=f"del_{mvx.id}")
+                    if btn:
+                        try:
+                            session.delete(mvx)
+                            session.commit()
+                            st.success(f"Movimentação #{mvx.id} excluída.")
+                            st.rerun()
+                        except Exception as e:
+                            session.rollback()
+                            st.error(f"Erro ao excluir: {e}")
 
 def page_estoque_por_deposito(session: Session):
     st.subheader("Estoque por Depósito (com Lotes)")
@@ -735,6 +754,7 @@ authenticator.login(location="main")
 name = st.session_state.get("name")
 auth_status = st.session_state.get("authentication_status")
 username = st.session_state.get("username")
+st.session_state["role"] = get_role(creds, username) if auth_status else "operator"
 
 if auth_status is False:
     st.error("Usuário/senha inválidos.")
@@ -743,7 +763,7 @@ elif auth_status is None:
     st.info("Entre com usuário e senha.")
     st.stop()
 
-role = get_role(creds, username)
+role = st.session_state["role"]
 
 with st.sidebar:
     st.write(f"👤 {name}  •  `{role}`")
@@ -753,7 +773,7 @@ with st.sidebar:
     if role == "admin":
         pages += ["Dashboard","Depósitos", "Relatórios", "Admin"]
     page = st.radio("Ir para", pages, index=0)
-    #st.caption("DB: " + DB_URL)
+    st.caption("Desenvolvido By: Leandro Janei")
 
 # DB session
 session: Session = SessionLocal()
