@@ -393,7 +393,7 @@ def page_dashboard(session: Session, role: str):
 
 def page_produtos(session: Session, role: str):
     st.subheader("Cadastro de Produtos")
-    can_edit = role == "admin"
+    can_edit = role == "admin", "operator"
 
     with st.expander("➕ Novo produto", expanded=False):
         col1, col2, col3 = st.columns(3)
@@ -426,7 +426,7 @@ def page_produtos(session: Session, role: str):
     st.subheader("Editar / Desativar")
     prod = product_selectbox(session, label="Selecione um produto para editar", key="edit_prod", only_active=False)
     if prod:
-        can_edit = role == "admin"
+        can_edit = role == "admin", "operator"
         e1, e2, e3 = st.columns(3)
         with e1:
             new_code = st.text_input("Código", value=prod.code, disabled=not can_edit, key=f"edit_code_{prod.id}")
