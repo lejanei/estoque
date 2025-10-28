@@ -44,15 +44,25 @@ Base = declarative_base()
 def build_authenticator():
     credentials = {
         "usernames": {
-            "leandro": {
-                "name": "Leandro Janei",
-                "password": "senha123", # senha123
+            "luciane": {
+                "name": "Luciane Araujo",
+                "password": "luaraujo2401", # senha123
                 "role": "admin"
+            },
+            "aline": {
+                "name": "Aline Corpa",
+                "password": "alinecorpa123", # admin123
+                "role": "operator"
             },
             "oper": {
                 "name": "Operador",
                 "password": "senha123", # admin123
                 "role": "operator"
+            },
+            "leandro": {
+                "name": "Leandro Janei",
+                "password": "janei121924", # admin123
+                "role": "admin"
             },
         }
     }
@@ -375,7 +385,7 @@ def page_dashboard(session: Session, role: str):
 
 def page_produtos(session: Session, role: str):
     st.subheader("Cadastro de Produtos")
-    can_edit = role == "admin"
+    can_edit = role == "admin", "oper"
 
     with st.expander("➕ Novo produto", expanded=False):
         col1, col2, col3 = st.columns(3)
@@ -408,7 +418,7 @@ def page_produtos(session: Session, role: str):
     st.subheader("Editar / Desativar")
     prod = product_selectbox(session, label="Selecione um produto para editar", key="edit_prod", only_active=False)
     if prod:
-        can_edit = role == "admin"
+        can_edit = role == "admin", "oper"
         e1, e2, e3 = st.columns(3)
         with e1:
             new_code = st.text_input("Código", value=prod.code, disabled=not can_edit)
