@@ -12,6 +12,7 @@ import os
 import datetime as dt
 from dateutil import tz
 from typing import Optional, List
+from io import BytesIO
 
 import streamlit as st
 import pandas as pd
@@ -380,17 +381,20 @@ def page_dashboard(session: Session, role: str):
                 out["TotalSugerido"] = (out["SugestaoCompra"] * out["Custo Unit."]).round(2)
             out["Data Pedido"] = dt.date.today().isoformat()
             out = out.rename(columns={
-                "SugestaoCompra":"Qtd Sugerida",
-                "TotalSugerido":"Total (R$)"
+                "SugestaoCompra": "Qtd Sugerida",
+                "TotalSugerido": "Total (R$)"
             })
-            csv = out.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                "⬇️ Baixar pedido de compra (CSV)",
-                data=csv,
-                file_name=f"pedido_compra_{dt.date.today().isoformat()}.csv",
-                mime="text/csv"
-            )
 
+            # 👉 Excel em memória
+            buffer = BytesIO()
+            out.to_excel(buffer, index=False, sheet_name="Pedido")
+            buffer.seek(0)
+            st.download_button(
+                "⬇️ Baixar pedido de compra (Excel)",
+                data=buffer,
+                file_name=f"pedido_compra_{dt.date.today().isoformat()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
 def page_produtos(session: Session, role: str):
     st.subheader("Cadastro de Produtos")
     can_edit = role == "admin", "operator"
@@ -601,6 +605,9 @@ def page_estoque_por_deposito(session: Session):
     search = st.text_input("Filtrar por nome/código/lote (contém)")
 
     dfl = compute_stock_by_warehouse_lot(session, warehouse_id=(wh.id if wh else None))
+    # ocultar lotes/produtos sem saldo
+    dfl = dfl[dfl["Estoque"] > 0]    
+
     if dfl.empty:
         st.info("Sem estoque lançado.")
         return
@@ -619,8 +626,16 @@ def page_estoque_por_deposito(session: Session):
 
     st.dataframe(dfl, use_container_width=True)
     with st.expander("📥 Exportar", expanded=False):
-        csv = dfl.to_csv(index=False).encode("utf-8-sig")
-        st.download_button("Exportar CSV", data=csv, file_name=f"estoque_por_deposito_lotes_{dt.date.today().isoformat()}.csv", mime="text/csv")
+        buffer = BytesIO()
+    # garante colunas/ordem atuais do dfl
+        dfl.to_excel(buffer, index=False, sheet_name="Estoque")
+        buffer.seek(0)
+        st.download_button(
+            "Exportar Excel",
+            data=buffer,
+            file_name=f"estoque_por_deposito_lotes_{dt.date.today().isoformat()}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 
 def page_relatorios(session: Session):
     st.subheader("Relatórios")
